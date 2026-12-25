@@ -64,6 +64,13 @@ jobs:
         env:
           PYTHONIOENCODING: utf-8
 
+      - name: 运行回归测试
+        run: |
+          npm test
+          python -m unittest discover -s tests -p "test_*.py"
+        env:
+          PYTHONIOENCODING: utf-8
+
       - name: 运行生成脚本
         run: python scripts/generate.py
         env:
@@ -73,6 +80,7 @@ jobs:
         run: |
           python scripts/check_templates.py
           python scripts/check_placeholders.py
+          python scripts/doctor.py --offline
         env:
           PYTHONIOENCODING: utf-8
 

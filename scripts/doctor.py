@@ -9,8 +9,10 @@
 """
 import json
 import re
+import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -40,7 +42,7 @@ def warn(msg):
     print("  [WARN] " + msg)
 
 
-def run(cmd):
+def run(cmd, timeout=None):
     """执行子进程，返回 (returncode, stdout+stderr)。"""
     p = subprocess.run(
         cmd,
@@ -49,6 +51,7 @@ def run(cmd):
         text=True,
         encoding="utf-8",
         errors="replace",
+        timeout=timeout,
     )
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
@@ -67,6 +70,7 @@ def check_files():
         "functions/_middleware.js", "functions/admin.js",
         "functions/_lib/content.js", "functions/_lib/xaml.js",
         "functions/_lib/weather.js", "functions/_lib/quizimage.js",
+        "functions/_lib/kv.js", "functions/_lib/admin-auth.js",
         "functions/_lib/admin-util.js", "functions/_lib/admin-theme.js",
         "functions/_lib/admin-api.js",
     ]
@@ -128,7 +132,7 @@ def check_js_syntax():
 
 
 def check_image_refs():
-    print("\n[5/5] 模板图片引用是否存在（本地资源）")
+    print("\n[5/5] 模板与选图池图片是否存在（本地资源）")
     text = ""
     for rel in ("Custom.xaml", "panel.xaml"):
         p = ROOT / rel
@@ -144,26 +148,59 @@ def check_image_refs():
         rel = r.lstrip("/")
         if not (ROOT / rel).exists():
             missing.append(r)
-    if missing:
-        fail("模板引用了不存在的本地图片：" + ", ".join(missing))
+
+    # quizImageFor() 按季节与天气类别动态拼文件名，不在静态 XAML 里，单独按计数表核对
+    qf = ROOT / "functions" / "_lib" / "quizimage.js"
+    pool_count = 0
+    if qf.exists():
+        qtext = qf.read_text(encoding="utf-8")
+        for map_name in ("SEASON_COUNT", "WEATHER_COUNT"):
+            m = re.search(map_name + r"\s*=\s*\{([^}]+)\}", qtext)
+            if not m:
+                continue
+            for stem, count in re.findall(r"(\w+)\s*:\s*(\d+)", m.group(1)):
+                for idx in range(1, int(count) + 1):
+                    pool_count += 1
+                    rel = f"images/quiz/{stem}-{idx:02d}.jpg"
+                    p = ROOT / rel
+                    if not p.exists() or p.stat().st_size == 0:
+                        missing.append(rel)
     else:
-        ok(f"本地图片引用均存在（{len(refs)} 个）")
+        missing.append("functions/_lib/quizimage.js")
+
+    if missing:
+        fail("图片资源缺失：" + ", ".join(sorted(set(missing))[:10]))
+    else:
+        ok(f"本地图片引用与动态选图池图片均存在（静态 {len(refs)} 个 / 选图池 {pool_count} 张）")
 
 
 # ---------------- 线上探测 ----------------
 
 def http(url, ua=None, timeout=20):
-    """用 curl 请求（Windows 自带 curl，避免 Python SSL 环境差异）。返回 (code, body, ctype)。"""
-    cmd = ["curl.exe", "-s", "-m", str(timeout), "-o", "-",
+    """用系统 curl 请求（兼容 Windows curl.exe 与 Linux/macOS curl）。返回 (code, body, ctype)。"""
+    curl_bin = shutil.which("curl") or shutil.which("curl.exe")
+    if not curl_bin:
+        return None, "未找到 curl", None
+    cmd = [curl_bin, "-sS", "-m", str(timeout), "-o", "-",
            "-w", "\n__META__%{http_code}|%{content_type}", url]
     if ua:
         cmd[1:1] = ["-A", ua]
-    code, out = run(cmd)
+    try:
+        p = subprocess.run(
+            cmd, cwd=str(ROOT), capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=timeout + 5,
+        )
+    except subprocess.TimeoutExpired:
+        return None, f"curl 进程超过 {timeout + 5}s 未结束", None
+    out = p.stdout or ""
     if "__META__" not in out:
-        return None, out, None
+        return None, (p.stderr or out).strip(), None
     body, meta = out.rsplit("\n__META__", 1)
     status, _, ctype = meta.partition("|")
-    return status.strip(), body, ctype.strip()
+    status = status.strip()
+    if status in ("", "000"):
+        return "000", (p.stderr or "").strip() or body, ctype.strip()
+    return status, body, ctype.strip()
 
 
 def check_online():
@@ -176,8 +213,14 @@ def check_online():
     ]
     for label, url, ua in checks:
         status, body, ctype = http(url, ua)
-        if status is None:
-            warn(f"{label}：请求失败（{body.strip()[:120]}）")
+        # 偶发连接失败（HTTP 000 / curl 返回空）或 5xx 最多自动重试 2 次，避免单次网络抖动误报故障
+        for attempt in range(2):
+            if status is not None and status != "000" and not (status and status.startswith("5")):
+                break
+            time.sleep(1)
+            status, body, ctype = http(url, ua)
+        if status is None or status == "000":
+            warn(f"{label}：重试后请求仍失败（{body.strip()[:120]}）")
             continue
         if status != "200":
             fail(f"{label} 返回 HTTP {status}")

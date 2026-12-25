@@ -21,11 +21,14 @@
 
 import {
   COOKIE_NAME, SESSION_TTL, QUOTA_LIMIT,
-  escapeHtml, safeEqual, randomToken, getCookie, securityHeaders,
+  escapeHtml, safeEqual, randomToken, getCookie, securityHeaders, isProtectedKvKey,
   fetchWithTimeout, ccToFlag, ccToName, fmtTime,
 } from "./_lib/admin-util.js";
 import { THEME_SCRIPT, THEME_CSS, loginPage } from "./_lib/admin-theme.js";
 import { cfGraphQL, fetchUsageSplit } from "./_lib/admin-api.js";
+import {
+  getLoginLock, recordLoginFailure, clearLoginFailures, formatLoginLockMessage,
+} from "./_lib/admin-auth.js";
 
 /* ---------------- 倒计时 ---------------- */
 
@@ -53,6 +56,15 @@ async function ensureD1Table(env) {
 }
 
 /* ---------------- 主入口 ---------------- */
+
+function loginErrorResponse(error, status, retryAfterSec = 0) {
+  const extra = { "Content-Type": "text/html; charset=utf-8" };
+  if (retryAfterSec > 0) extra["Retry-After"] = String(retryAfterSec);
+  return new Response(loginPage(error), {
+    status,
+    headers: securityHeaders(extra),
+  });
+}
 
 export async function onRequest(context) {
   const { request, env } = context;
@@ -132,28 +144,42 @@ export async function onRequest(context) {
     } catch (e) {
       form = new URLSearchParams();
     }
-    const providedPwd = String(form.get("pwd") || "");
-    if (safeEqual(providedPwd, adminPwd)) {
-      try {
-        await ensureD1Table(env);
-        const token = randomToken();
-        await env.STATS_DB.prepare(
-          "INSERT INTO admin_sessions (token, expires) VALUES (?, ?)"
-        ).bind(token, Date.now() + SESSION_TTL * 1000).run();
-        try { await env.STATS_DB.prepare("DELETE FROM admin_sessions WHERE expires < ?").bind(Date.now()).run(); } catch (e) {}
-        return new Response(null, {
-        status: 302,
-        headers: securityHeaders({
-          "Set-Cookie": `${COOKIE_NAME}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL}`,
-          Location: "/admin",
-        }),
-      });
-      } catch (e) {
-        return new Response("login error: " + (e && e.message ? e.message : String(e)), {
-          status: 500,
-          headers: { "Content-Type": "text/plain; charset=utf-8" },
-        });
+
+    // 未登录 POST 一律视为登录尝试：先查 D1 登录锁，再校验密码
+    if (!isAdmin) {
+      const clientIp = (request.headers.get("CF-Connecting-IP") || "unknown").slice(0, 64);
+      const lock = await getLoginLock(env, clientIp);
+      if (lock.locked) {
+        return loginErrorResponse(formatLoginLockMessage(lock.retryAfterSec), 429, lock.retryAfterSec);
       }
+      const providedPwd = String(form.get("pwd") || "");
+      if (safeEqual(providedPwd, adminPwd)) {
+        try {
+          await ensureD1Table(env);
+          const token = randomToken();
+          await env.STATS_DB.prepare(
+            "INSERT INTO admin_sessions (token, expires) VALUES (?, ?)"
+          ).bind(token, Date.now() + SESSION_TTL * 1000).run();
+          try { await env.STATS_DB.prepare("DELETE FROM admin_sessions WHERE expires < ?").bind(Date.now()).run(); } catch (e) {}
+          await clearLoginFailures(env, clientIp);
+          return new Response(null, {
+            status: 302,
+            headers: securityHeaders({
+              "Set-Cookie": `${COOKIE_NAME}=${token}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL}`,
+              Location: "/admin",
+            }),
+          });
+        } catch (e) {
+          // 不把 D1 内部报错细节暴露给未登录访客
+          console.error("[Admin] 登录会话写入失败：", e && e.message ? e.message : e);
+          return loginErrorResponse("登录服务暂时不可用，请稍后重试", 500);
+        }
+      }
+      const fail = await recordLoginFailure(env, clientIp);
+      if (fail.locked) {
+        return loginErrorResponse(formatLoginLockMessage(fail.retryAfterSec), 429, fail.retryAfterSec);
+      }
+      return loginErrorResponse(true, 401);
     }
 
     if (isAdmin) {
@@ -209,9 +235,8 @@ export async function onRequest(context) {
           const on = form.get("on") === "0" ? false : true;
           await env.HOMEPAGE_KV.put('homepage_banner', JSON.stringify({ text, enabled: on && text ? true : false }));
         } else if (action === "servercfg") {
-          const addr = String(form.get("addr") || "").trim();
-          const email = String(form.get("email") || "").trim();
-          await env.HOMEPAGE_KV.put('server_cfg', JSON.stringify({ addr, email }));
+          // 旧版“服务器推荐”卡片已下线，忽略历史表单的提交
+          actionOk = false;
         } else if (action === "quotecfg") {
           const text = String(form.get("text") || "").trim();
           if (text) await env.HOMEPAGE_KV.put('quote_custom', text);
@@ -228,7 +253,7 @@ export async function onRequest(context) {
           const fmsg = String(form.get("msg") || "").trim();
           let flist = [];
           try { const fr = await env.HOMEPAGE_KV.get("custom_festivals"); if (fr) flist = JSON.parse(fr) || []; } catch (e) { flist = []; }
-          if (fm >= 1 && fm <= 12 && fd >= 1 && fd <= 31 && fname) {
+          if (fm >= 1 && fm <= 12 && fd >= 1 && fd <= 31 && fname && new Date(Date.UTC(2024, fm - 1, fd)).getUTCMonth() === fm - 1 && new Date(Date.UTC(2024, fm - 1, fd)).getUTCDate() === fd) {
             flist.push({ month: fm, day: fd, name: fname, msg: fmsg });
             await env.HOMEPAGE_KV.put('custom_festivals', JSON.stringify(flist));
           }
@@ -243,7 +268,11 @@ export async function onRequest(context) {
           else await env.HOMEPAGE_KV.delete('banners');
         } else if (action === "kvdel") {
           const key = String(form.get("key") || "").trim();
-          if (key) await env.HOMEPAGE_KV.delete(key);
+          if (key && !isProtectedKvKey(key) && env.HOMEPAGE_KV) {
+            await env.HOMEPAGE_KV.delete(key);
+          } else if (isProtectedKvKey(key)) {
+            actionOk = false;
+          }
         } else if (action === "musicadd") {
           const name = String(form.get("name") || "").trim();
           const url = String(form.get("url") || "").trim();
@@ -333,7 +362,6 @@ export async function onRequest(context) {
       maintEtaRaw,
       maintReasonRaw,
       bannerRaw,
-      serverCfgRaw,
       quoteCfgRaw,
       countdownRaw,
       festivalsRaw,
@@ -346,7 +374,6 @@ export async function onRequest(context) {
       env.HOMEPAGE_KV.get("maint_eta"),
       env.HOMEPAGE_KV.get("maint_reason"),
       env.HOMEPAGE_KV.get("homepage_banner"),
-      env.HOMEPAGE_KV.get("server_cfg"),
       env.HOMEPAGE_KV.get("quote_custom"),
       env.HOMEPAGE_KV.get("custom_countdown"),
       env.HOMEPAGE_KV.get("custom_festivals"),
@@ -423,12 +450,6 @@ export async function onRequest(context) {
       bannerText = b.text || "";
       bannerOn = !!(b.enabled && b.text);
     } catch { bannerText = ""; bannerOn = false; }
-    let serverAddr = "mc.hypixel.net", serverEmail = "jklahhranget@163.com";
-    try {
-      const sc = JSON.parse(serverCfgRaw || "{}");
-      if (sc.addr) serverAddr = String(sc.addr);
-      if (sc.email) serverEmail = String(sc.email);
-    } catch { /* 默认值 */ }
     const quoteCustom = quoteCfgRaw || "";
     let countdownName = "", countdownDate = "";
     try {
@@ -496,11 +517,10 @@ export async function onRequest(context) {
         ).join("")
       : '<li class="empty-block">暂无封禁 IP</li>';
 
-    const kvSafe = new Set(["block:list","weather_version","maint_mode_live","maint_eta","maint_reason","maint_whitelist","homepage_banner","server_cfg","quote_custom","custom_countdown","custom_festivals","banners","d1_last_cleanup"]);
     const kvRows = kvKeys.length
       ? kvKeys.map((key) =>
           '<tr><td class="ip-text">' + escapeHtml(key) + '</td><td style="text-align:right;">'
-          + (kvSafe.has(key)
+          + (isProtectedKvKey(key)
               ? '<span style="color:#888;font-size:11px;">系统键</span>'
               : `<form method="post" class="inline-form" onsubmit="return confirm('确定删除 KV 键 ${escapeHtml(key)}？');"><input type="hidden" name="action" value="kvdel"><input type="hidden" name="key" value="${escapeHtml(key)}"><button type="submit" class="btn btn-danger btn-sm">删除</button></form>`)
           + '</td></tr>'
@@ -1127,18 +1147,8 @@ export async function onRequest(context) {
         </form>
       </div>
       <div class="manage-card">
-        <div class="manage-title">🖥 服务器推荐</div>
-        <p class="manage-desc">主推地址与投稿邮箱，主页"服务器推荐"卡片实时生效。</p>
-        <form method="post" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-          <input type="hidden" name="action" value="servercfg">
-          <input name="addr" type="text" value="${escapeHtml(serverAddr)}" placeholder="主推地址，如 mc.hypixel.net" style="flex:1;min-width:200px;">
-          <input name="email" type="text" value="${escapeHtml(serverEmail)}" placeholder="投稿邮箱" style="flex:1;min-width:160px;">
-          <button type="submit" class="btn btn-warn">保存</button>
-        </form>
-      </div>
-      <div class="manage-card">
         <div class="manage-title">💬 每日一言</div>
-        <p class="manage-desc">每行一条，主页优先从这些里随机。留空保存即恢复默认一言。</p>
+        <p class="manage-desc">每行一条，主页按访问者 IP 与日期每天分配一条。留空保存即恢复默认一言。</p>
         <form method="post">
           <input type="hidden" name="action" value="quotecfg">
           <textarea name="text" rows="6" placeholder="每行一条一言，如：今天也要好好挖矿。" style="width:100%;box-sizing:border-box;resize:vertical;font-size:12px;padding:8px;">${escapeHtml(quoteCustom)}</textarea>
@@ -1213,7 +1223,7 @@ export async function onRequest(context) {
       </div>
       <div class="manage-card">
         <div class="manage-title">🌤 天气缓存</div>
-        <p class="manage-desc">当前缓存版本 v${weatherVer}。重置后所有已缓存天气失效，下次访问将重新从接口盒子拉取。</p>
+        <p class="manage-desc">当前缓存版本 v${weatherVer}。重置后所有已缓存天气在约 20 秒内全部失效，下次访问重新拉取天气（主源失败自动走备用源）。</p>
         <form method="post">
           <input type="hidden" name="action" value="resetweather">
           <button type="submit" class="btn btn-warn">重置天气缓存</button>
@@ -1221,7 +1231,7 @@ export async function onRequest(context) {
       </div>
       <div class="manage-card">
         <div class="manage-title">🛠 服务器更新</div>
-        <p class="manage-desc">开启后主页显示"服务器正在更新"兜底页（带敲字动画 + 预计完成时间）。当前：<b style="color:${maintOn ? '#FF4444' : '#17DD62'}">${maintOn ? '已开启' : '已关闭'}</b></p>
+        <p class="manage-desc">开启后主页显示"服务器正在更新"兜底页（带加载动画 + 预计完成时间；配置生效最长延迟约 10 秒）。当前：<b style="color:${maintOn ? '#FF4444' : '#17DD62'}">${maintOn ? '已开启' : '已关闭'}</b></p>
         <form method="post" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
           <input type="hidden" name="action" value="maint">
           <input type="hidden" name="on" value="1">

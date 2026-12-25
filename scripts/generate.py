@@ -1,13 +1,10 @@
 # -*- coding: utf-8 -*-
 """
 PCL 主页生成脚本
-由 GitHub Actions 每 12 小时定时运行，生成带动态数据的 Custom.xaml。
-日期、幸运数字、幸运颜色、彩蛋、每日一言、人品分数、用户 IP 均由 Cloudflare Functions 动态替换。
-玩家 ID 由 PCL 的 {user} 替换标记自动填充。
-版本封面图优先从 Minecraft Wiki 抓取，失败时回退官方启动器新闻图。
-日期卡片背景使用必应每日壁纸。
-更新内容从 Minecraft Wiki 抓取，抓不到时显示 PCL 原生加载动画。
-服务器列表不再查询在线状态。
+由 GitHub Actions 每 12 小时定时运行，生成 Custom.xaml 与 panel.xaml。
+日期、幸运数字、幸运颜色、每日一言、题目、彩蛋等由 Cloudflare Functions 在请求时替换。
+日期卡片背景使用必应每日壁纸，失败时回退本地 kkange.png。
+主页当前不再展示版本卡片；生成器保留旧的版本/更新日志抓取函数供日后恢复。
 """
 
 import time
@@ -658,31 +655,12 @@ def _copy_button_logo():
             "64-29 64-64v-64h-64v64H192V384h64V320z")
 
 
-def build_panel_xaml(server_list):
+def build_panel_xaml(server_list=None):
     """用 templates/panel.xaml.tpl 生成“更多功能”面板。
 
-    服务器条目来自 SERVER_LIST，每条由 templates/server_item.tpl 渲染后整体缩进。
+    server_list 参数仅为兼容旧调用保留；当前面板已移除服务器推荐卡，不再注入条目。
     """
-    item_tpl = load_template("server_item.tpl")
-    copy_logo = _copy_button_logo()
-
-    items = []
-    for srv in server_list:
-        items.append(
-            item_tpl
-            .replace("{{NAME}}", escape_xaml_attr(srv["name"]))
-            .replace("{{ADDRESS}}", escape_xaml_attr(srv["address"]))
-            .replace("{{COPY_LOGO}}", copy_logo)
-            .rstrip("\n")
-        )
-
-    server_items = indent_block("\n".join(items), SERVER_ITEM_INDENT)
-
     return render_template(load_template("panel.xaml.tpl"), {
-        # 模板里占位符所在行自带换行，故此处不带尾换行，避免多出空行
-        "SERVER_ITEMS": server_items,
-        "COPY_LOGO": copy_logo,
-        # 面板里的图标需绝对 URL：MyListItem.Logo 不接受相对路径
         "BASE_URL": BASE_URL,
     })
 
@@ -749,8 +727,7 @@ def build_xaml():
 
     wallpaper_url = fetch_bing_wallpaper()
 
-    server_list = fetch_server_list()
-    panel_xaml = build_panel_xaml(server_list)
+    panel_xaml = build_panel_xaml()
 
     xaml = render_template(load_template("Custom.xaml.tpl"), {
         "BASE_URL": BASE_URL,
@@ -775,7 +752,7 @@ def main():
     print("已生成：" + str(panel_output))
 
     panel_meta = json.dumps(
-        {"Title": "更多功能", "Description": "实用工具 · 服务器推荐 · MC 知识"},
+        {"Title": "更多功能", "Description": "每日一题 · 神秘彩蛋 · 画板 · 实用工具"},
         ensure_ascii=False,
     )
     panel_json = base_dir / "panel.json"

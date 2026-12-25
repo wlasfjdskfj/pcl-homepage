@@ -1,0 +1,8 @@
+{
+  "name": "pcl2-personal-homepage",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test tests/lunar-xaml.test.js tests/weather.test.js tests/admin-auth.test.js tests/middleware.test.js"
+  }
+}

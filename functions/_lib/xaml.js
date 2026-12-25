@@ -1,11 +1,17 @@
 // XAML 构建与转义工具（从 _middleware.js 抽离）
 
-// XAML 文本转义（后台可配置文案进入 XAML 前必须调用，避免一个 & 或 < 导致整页白屏）
+// XAML 文本/属性转义（后台可配置文案进入 XAML 前必须调用，避免 &、<、引号导致整页白屏）
 function escapeXaml(str) {
   return String(str)
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;");
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+// 用于已预置 &#xA; 换行实体的属性（如彩蛋弹窗）：防止换行实体被二次转义成可见文本
+function escapeXamlAttr(str) {
+  return escapeXaml(str).replace(/&amp;(#(?:x[0-9a-fA-F]+|\d+));/g, "&$1;");
 }
 
 // 每日一题分类徽章（横幅压在图片上，统一白色，不随分类用高饱和彩色）
@@ -16,7 +22,7 @@ function quizAccent() {
 function buildQuizTag(cat) {
   const label = cat || "综合";
   return '<Border CornerRadius="9" Padding="11,3,11,3" HorizontalAlignment="Right" VerticalAlignment="Center" Background="#99000000">'
-    + '<TextBlock Text="' + label + '" FontSize="11" FontWeight="Bold" Foreground="#FFFFFF" VerticalAlignment="Center"/>'
+    + '<TextBlock Text="' + escapeXaml(label) + '" FontSize="11" FontWeight="Bold" Foreground="#FFFFFF" VerticalAlignment="Center"/>'
     + '</Border>';
 }
 
@@ -86,4 +92,4 @@ function buildFallbackXaml(title, message, eta, reason) {
     '</StackPanel>';
 }
 
-export { escapeXaml, buildFallbackXaml, buildQuizTag, quizAccent };
+export { escapeXaml, escapeXamlAttr, buildFallbackXaml, buildQuizTag, quizAccent };

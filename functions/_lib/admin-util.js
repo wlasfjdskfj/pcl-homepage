@@ -6,6 +6,12 @@
 const COOKIE_NAME = "admin_session";
 const SESSION_TTL = 60 * 60 * 8;
 const QUOTA_LIMIT = 100000;
+// 禁止通过后台“KV 存储”按钮删除的关键配置键（前后端共用同一份名单）
+const PROTECTED_KV_KEYS = new Set([
+  "block:list", "weather_version", "maint_mode_live", "maint_eta", "maint_reason",
+  "maint_whitelist", "homepage_banner", "quote_custom", "custom_countdown",
+  "custom_festivals", "banners", "d1_last_cleanup",
+]);
 
 /* ---------------- 工具函数 ---------------- */
 
@@ -35,7 +41,17 @@ function randomToken() {
 function getCookie(request, name) {
   const header = request.headers.get("Cookie") || "";
   const match = header.match(new RegExp(`(?:^|;\\s*)${name}=([^;]*)`));
-  return match ? decodeURIComponent(match[1]) : "";
+  if (!match) return "";
+  try {
+    return decodeURIComponent(match[1]);
+  } catch (e) {
+    // 畸形 Cookie（如未闭合的 %E0）按未登录处理，不能让后台整页 500
+    return "";
+  }
+}
+
+function isProtectedKvKey(key) {
+  return PROTECTED_KV_KEYS.has(String(key || ""));
 }
 
 function securityHeaders(extra = {}) {
@@ -120,8 +136,8 @@ function fmtTime(ms) {
 }
 
 export {
-  COOKIE_NAME, SESSION_TTL, QUOTA_LIMIT,
-  escapeHtml, safeEqual, randomToken, getCookie, securityHeaders,
+  COOKIE_NAME, SESSION_TTL, QUOTA_LIMIT, PROTECTED_KV_KEYS,
+  escapeHtml, safeEqual, randomToken, getCookie, securityHeaders, isProtectedKvKey,
   fetchWithTimeout, ccToFlag, ccToName, fmtTime,
   COUNTRY_NAMES,
 };

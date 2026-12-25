@@ -1,14 +1,23 @@
 // 实时天气：按访问者 IP 动态定位（apihz tqybip.php，中国气象局）
 // 主源 apihz 按 CF-Connecting-IP 直接定位城市；失败时用 ipwho.is 拿经纬度 → Open-Meteo 兜底。
-// 缓存按 IP 分桶（同一人当天命中自己的缓存）。
-import { escapeXaml } from './xaml.js';
+// 主源和兜底结果统一写入 KV（1 小时缓存），避免兜底链路每次刷新主页都重打外部接口。
 
-function fetchWithTimeout(url, opts, ms) {
+import { escapeXaml } from './xaml.js';
+import { kvGet, kvGetCached } from './kv.js';
+
+const CACHE_TTL_SEC = 3600;
+const CACHE_PREFIX = 'weather:v5:';
+const VERSION_CACHE_MS = 20000;
+const TOTAL_BUDGET_MS = 9000;
+
+async function fetchWithTimeout(url, opts, ms) {
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), ms || 5000);
-  return fetch(url, Object.assign({ signal: controller.signal }, opts || {}))
-    .then((r) => { clearTimeout(timer); return r; })
-    .catch((e) => { clearTimeout(timer); throw e; });
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, Object.assign({}, opts || {}, { signal: controller.signal }));
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 const WCODE = {
@@ -45,12 +54,18 @@ function buildWeatherUnavailable() {
 }
 
 // 居中无图标版式：温度为主，天气/城市次之，分隔线，风力，建议。
-function buildWeatherXaml(city, temp, desc, wind, isDay, source, kind) {
+function buildWeatherXaml(city, temp, desc, wind, source) {
+  const tempNum = Number(temp);
+  const windNum = Number(wind);
+  const t = Number.isFinite(tempNum) ? Math.round(tempNum) : null;
+  const w = Number.isFinite(windNum) ? Math.max(0, Math.round(windNum)) : 0;
+  if (t === null) return buildWeatherUnavailable();
+
   const _pick = (arr) => arr[Math.floor(Math.random() * arr.length)];
   let tip;
-  if (temp >= 30) tip = _pick(["注意防暑，别中暑了", "天太热，记得多补水", "高温下挖矿，记得带水桶", "大热天适合在家吹风扇"]);
-  else if (temp <= 0) tip = _pick(["注意保暖，别冻坏了", "天冷，多穿点再出门", "低温下带好食物和火把", "天寒地冻，适合在家烤火"]);
-  else if (wind >= 40) tip = _pick(["风有点大，注意脚下", "风大，挖矿小心方块掉落", "大风天，走路别被吹飞", "风大浪急，别去海边"]);
+  if (t >= 30) tip = _pick(["注意防暑，别中暑了", "天太热，记得多补水", "高温下挖矿，记得带水桶", "大热天适合在家吹风扇"]);
+  else if (t <= 0) tip = _pick(["注意保暖，别冻坏了", "天冷，多穿点再出门", "低温下带好食物和火把", "天寒地冻，适合在家烤火"]);
+  else if (w >= 40) tip = _pick(["风有点大，注意脚下", "风大，挖矿小心方块掉落", "大风天，走路别被吹飞", "风大浪急，别去海边"]);
   else {
     const d = String(desc || "");
     if (/雷|雹/.test(d)) tip = _pick(["雷雨天别站高处，小心被雷劈", "雷雨天气，适合在家研究红石", "打雷了，快进屋躲躲", "雷雨交加，别带金属装备"]);
@@ -63,7 +78,7 @@ function buildWeatherXaml(city, temp, desc, wind, isDay, source, kind) {
   return '<Border CornerRadius="10" Padding="16,16" Margin="0,0,0,8" Background="{DynamicResource ColorBrush7}">'
     + '<StackPanel>'
     + '<StackPanel Orientation="Horizontal" HorizontalAlignment="Center">'
-    + '<TextBlock Text="' + temp + '°" FontSize="36" FontWeight="Bold" Foreground="{DynamicResource ColorBrush1}" />'
+    + '<TextBlock Text="' + t + '°" FontSize="36" FontWeight="Bold" Foreground="{DynamicResource ColorBrush1}" />'
     + '<TextBlock Text="' + escapeXaml(desc) + '" FontSize="15" VerticalAlignment="Bottom" Foreground="{DynamicResource ColorBrush3}" Margin="8,0,0,8" />'
     + '</StackPanel>'
     + '<TextBlock Text="' + escapeXaml(city) + '" FontSize="11" HorizontalAlignment="Center" Foreground="{DynamicResource ColorBrush3}" Margin="0,2,0,0" />'
@@ -73,98 +88,145 @@ function buildWeatherXaml(city, temp, desc, wind, isDay, source, kind) {
     + '<GradientStop Color="#33808080" Offset="0.5" />'
     + '<GradientStop Color="#00000000" Offset="1" />'
     + '</LinearGradientBrush></Border.Background></Border>'
-    + '<TextBlock Text="风力 ' + wind + ' km/h" FontSize="11" HorizontalAlignment="Center" Foreground="{DynamicResource ColorBrush3}" />'
+    + '<TextBlock Text="风力 ' + w + ' km/h" FontSize="11" HorizontalAlignment="Center" Foreground="{DynamicResource ColorBrush3}" />'
     + '<TextBlock Text="' + escapeXaml(tip) + '" FontSize="12" HorizontalAlignment="Center" Foreground="{DynamicResource ColorBrush1}" Margin="0,4,0,0" TextWrapping="Wrap" TextAlignment="Center" />'
     + '</StackPanel>'
     + '</Border>'
-    + '<local:MyHint Theme="Blue" Margin="0,0,0,0" Text="' + (source || "天气数据来自中国气象局") + '" />';
+    + '<local:MyHint Theme="Blue" Margin="0,0,0,0" Text="' + escapeXaml(source || "天气数据来自中国气象局") + '" />';
 }
 
-// apihz 按 IP 实时天气：tqybip.php
-async function fetchApihzByIp(env, ip) {
+function normalizeWeatherData(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  if (raw.temp === null || raw.temp === undefined || raw.temp === '') return null;
+  const temp = Number(raw.temp);
+  if (!Number.isFinite(temp)) return null;
+  const windNum = Number(raw.wind);
+  const city = String(raw.city || '未知').slice(0, 40);
+  const desc = String(raw.desc || '未知').slice(0, 30);
+  const source = String(raw.source || '天气数据来自中国气象局。').slice(0, 60);
+  return {
+    city,
+    temp: Math.round(temp),
+    wind: Number.isFinite(windNum) ? Math.max(0, Math.round(windNum)) : 0,
+    desc,
+    source,
+    kind: raw.kind || classifyWeather(null, desc),
+  };
+}
+
+function buildWeatherResult(data) {
+  return { body: buildWeatherXaml(data.city, data.temp, data.desc, data.wind, data.source), kind: data.kind };
+}
+
+// apihz 按 IP 实时天气（返回结构化数据，由 fetchWeather 统一渲染与缓存）
+async function fetchApihzData(env, ip, timeoutMs) {
   try {
     const id = (env && env.APIHZ_ID) || "";
     const key = (env && env.APIHZ_KEY) || "";
-    if (!id || !key || !env.HOMEPAGE_KV || !ip || ip === "unknown") return null;
+    if (!id || !key || !ip || ip === "unknown") return null;
 
-    let weatherVer = "0";
-    try { weatherVer = (await env.HOMEPAGE_KV.get('weather_version')) || "0"; } catch (e) {}
-    const cacheKey = "weather:v4:" + weatherVer + ":" + ip; // 按访问者 IP 分桶
-    const cached = await env.HOMEPAGE_KV.get(cacheKey).catch(() => null);
-    if (cached) {
-      try {
-        const d = JSON.parse(cached);
-        const k = d.kind || classifyWeather(null, d.desc);
-        return { body: buildWeatherXaml(d.city, d.temp, d.desc, d.wind, true, d.source || "天气数据来自中国气象局。", k), kind: k };
-      } catch (e) {}
-    }
     const url = "https://cn.apihz.cn/api/tianqi/tqybip.php?id=" + encodeURIComponent(id)
       + "&key=" + encodeURIComponent(key)
       + "&ip=" + encodeURIComponent(ip);
-    let r;
-    try {
-      r = await fetchWithTimeout(url, { headers: { "User-Agent": "PCL-Homepage" } }, 5000);
-    } catch (e) { return null; }
+    const r = await fetchWithTimeout(url, { headers: { "User-Agent": "PCL-Homepage" } }, timeoutMs);
     if (!r.ok) return null;
     const j = await r.json();
     if (!j || j.code !== 200 || !j.nowinfo) return null;
-    const temp = Math.round(j.nowinfo.temperature);
-    const wind = Math.round((j.nowinfo.windSpeed || 0) * 3.6); // m/s → km/h
     const desc = (j.weather1 && j.weather2 && j.weather1 !== j.weather2)
-      ? (j.weather1 + "转" + j.weather2) : (j.weather1 || "未知");
-    const city = j.name || j.shi || "未知";
-    const source = "天气数据来自中国气象局。";
-    const k = classifyWeather(null, desc);
-    try {
-      await env.HOMEPAGE_KV.put(cacheKey, JSON.stringify({ city, temp, desc, wind, source, kind: k }), { expirationTtl: 3600 });
-    } catch (e) {}
-    return { body: buildWeatherXaml(city, temp, desc, wind, true, source, k), kind: k };
+      ? (j.weather1 + "转" + j.weather2) : (j.weather1 || j.weather2 || "未知");
+    const windRaw = j.nowinfo.windSpeed;
+    const windKmh = (windRaw === undefined || windRaw === null || windRaw === '') ? 0 : Number(windRaw) * 3.6;
+    return normalizeWeatherData({
+      temp: j.nowinfo.temperature,
+      wind: windKmh,
+      desc,
+      city: j.name || j.shi || "未知",
+      source: "天气数据来自中国气象局。",
+    });
   } catch (e) {
-    console.error("[Weather] apihz 按 IP 失败：", e);
+    console.error("[Weather] apihz 按 IP 失败：", e && e.message ? e.message : e);
     return null;
   }
 }
 
-// 兜底：按 IP 查经纬度（ipwho.is）
-async function fetchGeo(ip) {
+async function fetchGeo(ip, timeoutMs) {
   try {
-    const r = await fetchWithTimeout("https://ipwho.is/" + encodeURIComponent(ip), { headers: { "User-Agent": "PCL-Homepage" } }, 4000);
+    const r = await fetchWithTimeout("https://ipwho.is/" + encodeURIComponent(ip), { headers: { "User-Agent": "PCL-Homepage" } }, timeoutMs);
     if (!r.ok) return null;
     const j = await r.json();
     if (!j || j.success === false) return null;
-    return { lat: j.latitude, lon: j.longitude, city: j.city || "未知" };
-  } catch (e) { return null; }
-}
-
-// Open-Meteo 兜底（用上面拿到的经纬度）
-async function fetchGeoOpenMeteo(lat, lon, city) {
-  try {
-    const wUrl = "https://api.open-meteo.com/v1/forecast?latitude=" + lat + "&longitude=" + lon
-      + "&current=temperature_2m,weather_code,wind_speed_10m,is_day&timezone=auto";
-    const wRes = await fetchWithTimeout(wUrl, { headers: { "User-Agent": "PCL-Homepage" } }, 5000);
-    if (!wRes.ok) return null;
-    const w = await wRes.json();
-    const cw = (w && w.current) || {};
-    const temp = Math.round(cw.temperature_2m);
-    const wind = Math.round(cw.wind_speed_10m);
-    const desc = WCODE[cw.weather_code] || "未知";
-    const kind = classifyWeather(cw.weather_code, desc);
-    return { body: buildWeatherXaml(city, temp, desc, wind, cw.is_day, "天气数据来自 Open-Meteo。", kind), kind: kind };
+    if (j.latitude === null || j.latitude === undefined || j.longitude === null || j.longitude === undefined) return null;
+    const lat = Number(j.latitude), lon = Number(j.longitude);
+    if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+    return { lat, lon, city: j.city || "未知" };
   } catch (e) {
-    console.error("[Weather] Open-Meteo 兜底失败：", e);
     return null;
   }
 }
 
-async function fetchWeather(env, ip) {
-  const apihz = await fetchApihzByIp(env, ip);
-  if (apihz) return apihz;
-  const geo = await fetchGeo(ip);
-  if (geo) {
-    const om = await fetchGeoOpenMeteo(geo.lat, geo.lon, geo.city);
-    if (om) return om;
+async function fetchOpenMeteoData(geo, timeoutMs) {
+  try {
+    const wUrl = "https://api.open-meteo.com/v1/forecast?latitude=" + geo.lat + "&longitude=" + geo.lon
+      + "&current=temperature_2m,weather_code,wind_speed_10m&timezone=auto";
+    const wRes = await fetchWithTimeout(wUrl, { headers: { "User-Agent": "PCL-Homepage" } }, timeoutMs);
+    if (!wRes.ok) return null;
+    const w = await wRes.json();
+    const cw = (w && w.current) || {};
+    const desc = WCODE[cw.weather_code] || "未知";
+    return normalizeWeatherData({
+      temp: cw.temperature_2m,
+      wind: cw.wind_speed_10m,
+      desc,
+      city: geo.city,
+      source: "天气数据来自 Open-Meteo。",
+      kind: classifyWeather(cw.weather_code, desc),
+    });
+  } catch (e) {
+    console.error("[Weather] Open-Meteo 兜底失败：", e && e.message ? e.message : e);
+    return null;
   }
-  return { body: buildWeatherUnavailable(), kind: null };
+}
+
+function budgetSlice(deadline, capMs, minMs = 400) {
+  const remain = deadline - Date.now();
+  return remain >= minMs ? Math.min(capMs, remain) : 0;
+}
+
+async function fetchWeather(env, ip) {
+  const canCache = !!(env && env.HOMEPAGE_KV && ip && ip !== "unknown");
+  let cacheKey = "";
+  if (canCache) {
+    const weatherVer = String(await kvGetCached(env, 'weather_version', '0', VERSION_CACHE_MS));
+    cacheKey = CACHE_PREFIX + weatherVer + ':' + ip;
+    const cached = await kvGet(env, cacheKey, null);
+    if (cached) {
+      try {
+        const data = normalizeWeatherData(JSON.parse(cached));
+        if (data) return buildWeatherResult(data);
+      } catch (e) { /* 缓存损坏时重新拉取 */ }
+    }
+  }
+
+  const deadline = Date.now() + TOTAL_BUDGET_MS;
+  let data = null;
+  const apihzBudget = budgetSlice(deadline, 4000, 500);
+  if (apihzBudget) data = await fetchApihzData(env, ip, apihzBudget);
+
+  if (!data) {
+    const geoBudget = budgetSlice(deadline, 2500, 400);
+    const geo = geoBudget ? await fetchGeo(ip, geoBudget) : null;
+    const omBudget = geo ? budgetSlice(deadline, 4000, 400) : 0;
+    if (geo && omBudget) data = await fetchOpenMeteoData(geo, omBudget);
+  }
+
+  if (!data) return { body: buildWeatherUnavailable(), kind: null };
+
+  if (cacheKey) {
+    try {
+      await env.HOMEPAGE_KV.put(cacheKey, JSON.stringify(data), { expirationTtl: CACHE_TTL_SEC });
+    } catch (e) { /* 缓存写失败不影响本次展示 */ }
+  }
+  return buildWeatherResult(data);
 }
 
 export { fetchWeather, buildWeatherXaml, buildWeatherUnavailable, classifyWeather };

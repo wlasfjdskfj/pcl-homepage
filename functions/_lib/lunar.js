@@ -98,21 +98,24 @@ function solar2lunar(y, m, d){
 // 今天命中的节日（公历优先，再查农历），extra 为后台自定义节日
 function getFestival(date, extra) {
   const all = (extra && extra.length) ? FESTIVALS.concat(extra) : FESTIVALS;
-  const solar = all.find((f) => f.month === date.month && f.day === date.day);
+  const month = Number(date.month), day = Number(date.day);
+  const solar = all.find((f) => Number(f.month) === month && Number(f.day) === day);
   if (solar) return solar;
-  const lun = solar2lunar(date.year, date.month, date.day);
+  const lun = solar2lunar(Number(date.year), month, day);
   return LUNAR_FESTIVALS.find((f) => f.lm === lun.m && f.ld === lun.d) || null;
 }
 
 function buildFestivalBanner(festival) {
   if (!festival) return "";
-  const text = escapeXaml("今天是 " + festival.name + "！" + festival.msg);
+  const msg = festival.msg ? String(festival.msg) : "";
+  const text = escapeXaml("今天是 " + String(festival.name || "") + "！" + msg);
   return '<local:MyHint Theme="Red" Margin="0,0,0,12" Text="' + text + '" />';
 }
 
 // 节日/纪念日倒计时（右上角胶囊）；custom 为后台自定义倒计时目标
 function buildCountdownXaml(date, custom, extra) {
-  const today = Date.UTC(date.year, date.month - 1, date.day);
+  const year0 = Number(date.year), month0 = Number(date.month), day0 = Number(date.day);
+  const today = Date.UTC(year0, month0 - 1, day0);
   if (custom && custom.name && custom.date) {
     const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(custom.date);
     if (m) {
@@ -131,14 +134,15 @@ function buildCountdownXaml(date, custom, extra) {
   const allF = (extra && extra.length) ? FESTIVALS.concat(extra) : FESTIVALS;
   const events = [];
   for (const f of allF) {
-    let y = date.year;
-    if (Date.UTC(y, f.month - 1, f.day) < today) y += 1;
-    events.push({ name: f.name, year: y, month: f.month, day: f.day });
+    const fm = Number(f.month), fd = Number(f.day);
+    let y = year0;
+    if (Date.UTC(y, fm - 1, fd) < today) y += 1;
+    events.push({ name: f.name, year: y, month: fm, day: fd });
   }
-  for (const y of [date.year - 1, date.year, date.year + 1]) {
+  for (const y of [year0 - 1, year0, year0 + 1]) {
     for (const f of LUNAR_FESTIVALS) {
       const s = lunarToSolar(y, f.lm, f.ld);
-      if (s.y >= date.year && s.y <= date.year + 1) {
+      if (s.y >= year0 && s.y <= year0 + 1) {
         events.push({ name: f.name, year: s.y, month: s.m, day: s.d });
       }
     }

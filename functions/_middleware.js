@@ -15,10 +15,10 @@ import { QUIZ } from './_lib/quiz.js';
 import { getFestival, buildFestivalBanner, buildCountdownXaml } from './_lib/lunar.js';
 import { fetchWeather } from './_lib/weather.js';
 import { quizImageFor } from './_lib/quizimage.js';
-import { escapeXaml, buildFallbackXaml, buildQuizTag, quizAccent } from './_lib/xaml.js';
+import { escapeXaml, escapeXamlAttr, buildFallbackXaml, buildQuizTag, quizAccent } from './_lib/xaml.js';
 import { buildMultiBanner, buildSingleBanner } from './_lib/banner.js';
 import { recordVisit } from './_lib/stats.js';
-import { kvGet, kvGetJson } from './_lib/kv.js';
+import { kvGetCached, kvGetJsonCached } from './_lib/kv.js';
 
 // ============ 纯工具函数 ============
 
@@ -112,6 +112,9 @@ function isTrustedClient(ua, referer) {
 
 // 动态数据端点：主页、面板、帮助元数据、根路径
 const DATA_ENDPOINTS = ['/Custom.xaml', '/panel.xaml', '/panel.json', '/'];
+// 后台内容配置在实例内短缓存 30s；封禁/维护开关更敏感，只缓存 10s
+const HOME_KV_CACHE_MS = 30000;
+const GUARD_KV_CACHE_MS = 10000;
 
 // ============ 中间件 ============
 
@@ -140,6 +143,7 @@ export async function onRequest(context) {
         'Expires': '0',
         'CDN-Cache-Control': 'no-store',
         'Cloudflare-CDN-Cache-Control': 'no-store',
+        ...BASE_SECURITY_HEADERS,
       },
     });
   }
@@ -148,13 +152,13 @@ export async function onRequest(context) {
   if (url.pathname === '/Custom.xaml' || url.pathname === '/') {
     const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
 
-    // 2.1 第一批：封禁 + 维护（决定是否直接拦截，4 个 KV 并行读）
+    // 2.1 第一批：封禁 + 维护（决定是否直接拦截，KV 读取走 30s 实例内短缓存）
     const [blockRaw, maintRaw, maintEta, maintReason, maintWlRaw] = await Promise.all([
-      kvGet(env, 'block:list', '{}'),
-      kvGet(env, 'maint_mode_live', ''),
-      kvGet(env, 'maint_eta', ''),
-      kvGet(env, 'maint_reason', ''),
-      kvGet(env, 'maint_whitelist', '{}'),
+      kvGetCached(env, 'block:list', '{}', GUARD_KV_CACHE_MS),
+      kvGetCached(env, 'maint_mode_live', '', GUARD_KV_CACHE_MS),
+      kvGetCached(env, 'maint_eta', '', GUARD_KV_CACHE_MS),
+      kvGetCached(env, 'maint_reason', '', GUARD_KV_CACHE_MS),
+      kvGetCached(env, 'maint_whitelist', '{}', GUARD_KV_CACHE_MS),
     ]);
 
     // 封禁检查
@@ -183,12 +187,11 @@ export async function onRequest(context) {
         return null;
       }),
       Promise.all([
-        kvGet(env, "quote_custom", null),
-        kvGetJson(env, "server_cfg", null),
-        kvGet(env, "custom_festivals", null),
-        kvGetJson(env, "custom_countdown", null),
-        kvGet(env, "banners", null),
-        kvGetJson(env, "homepage_banner", null),
+        kvGetCached(env, "quote_custom", null, HOME_KV_CACHE_MS),
+        kvGetCached(env, "custom_festivals", null, HOME_KV_CACHE_MS),
+        kvGetJsonCached(env, "custom_countdown", null, HOME_KV_CACHE_MS),
+        kvGetCached(env, "banners", null, HOME_KV_CACHE_MS),
+        kvGetJsonCached(env, "homepage_banner", null, HOME_KV_CACHE_MS),
       ]),
       fetchWeather(env, ip),
     ]);
@@ -212,7 +215,7 @@ export async function onRequest(context) {
 
     // 2.4 组装与替换：任何未预期异常都兜底为"服务器正在更新"，避免 PCL 白屏
     try {
-      const [quoteRaw, , efRaw, customCountdown, multiBannersRaw, singleBanner] = cfg;
+      const [quoteRaw, efRaw, customCountdown, multiBannersRaw, singleBanner] = cfg;
 
       const date = getBeijingDate();
       const today = date.dateStr;
@@ -254,21 +257,22 @@ export async function onRequest(context) {
       let bannerBody = buildMultiBanner(multiBannersRaw);
       if (!bannerBody) bannerBody = buildSingleBanner(singleBanner);
 
+      // 使用函数替换值，避免自定义文案里的 $&、$' 被 String.replace 当作特殊替换符展开
       xaml = xaml
-        .replace(/__DATE_MONTH__/g, date.month)
-        .replace(/__DATE_DAY__/g, date.day)
-        .replace(/__DATE_WEEKDAY__/g, date.weekday)
-        .replace(/__GREETING__/g, date.greeting)
-        .replace(/__GREETING_SUB__/g, escapeXaml(greetingSub))
-        .replace(/__USER_IP__/g, escapeXaml(ip))
-        .replace(/__LUCKY_NUMBER__/g, String(num))
-        .replace(/__LUCKY_COLOR_NAME__/g, color.name)
-        .replace(/__LUCKY_COLOR_HEX__/g, color.hex)
-        .replace(/__QUOTE__/g, quoteSafe)
-        .replace(/<!--\s*__FESTIVAL_BANNER__\s*-->|__FESTIVAL_BANNER__/g, festivalBanner)
-        .replace(/<!--\s*__WEATHER_BODY__\s*-->|__WEATHER_BODY__/g, weatherBody)
-        .replace(/<!--\s*__COUNTDOWN_BODY__\s*-->|__COUNTDOWN_BODY__/g, countdownBody)
-        .replace(/<!--\s*__BANNER__\s*-->|__BANNER__/g, bannerBody);
+        .replace(/__DATE_MONTH__/g, () => date.month)
+        .replace(/__DATE_DAY__/g, () => date.day)
+        .replace(/__DATE_WEEKDAY__/g, () => date.weekday)
+        .replace(/__GREETING__/g, () => date.greeting)
+        .replace(/__GREETING_SUB__/g, () => escapeXaml(greetingSub))
+        .replace(/__USER_IP__/g, () => escapeXaml(ip))
+        .replace(/__LUCKY_NUMBER__/g, () => String(num))
+        .replace(/__LUCKY_COLOR_NAME__/g, () => color.name)
+        .replace(/__LUCKY_COLOR_HEX__/g, () => color.hex)
+        .replace(/__QUOTE__/g, () => quoteSafe)
+        .replace(/<!--\s*__FESTIVAL_BANNER__\s*-->|__FESTIVAL_BANNER__/g, () => festivalBanner)
+        .replace(/<!--\s*__WEATHER_BODY__\s*-->|__WEATHER_BODY__/g, () => weatherBody)
+        .replace(/<!--\s*__COUNTDOWN_BODY__\s*-->|__COUNTDOWN_BODY__/g, () => countdownBody)
+        .replace(/<!--\s*__BANNER__\s*-->|__BANNER__/g, () => bannerBody);
 
       return new Response(xaml, {
         headers: Object.assign({}, XAML_HEADERS_NO_STORE, { 'Vary': 'CF-Connecting-IP' }),
@@ -279,23 +283,20 @@ export async function onRequest(context) {
     }
   }
 
-  // 3. 子页面 panel.xaml（"更多功能"：实用工具 / 服务器推荐 / MC 知识）
-  //    静态面板经"打开帮助"加载，再按访问者 IP 动态替换每日一题、服务器地址、彩蛋；不做节日/访问统计；天气仅用于横幅选图（命中1小时缓存，主页已取过不重复外呼）
+  // 3. 子页面 panel.xaml（"更多功能"：每日一题 / 彩蛋 / 画板 / 实用工具）
+  //    天气仅用于横幅选图（命中 1 小时缓存时复用主页缓存，不重复外呼）
   if (url.pathname === '/panel.xaml') {
     const ip = request.headers.get('CF-Connecting-IP') || 'unknown';
 
-    // 封禁列表 + 服务器配置 + 静态面板模板，并行读取
-    const [blockRaw, assetResp, weather] = await Promise.all([
-      kvGet(env, 'block:list', '{}'),
+    // 先读封禁与静态面板；被封禁的 IP 直接返回，不再白调外部天气接口
+    const [blockRaw, assetResp] = await Promise.all([
+      kvGetCached(env, 'block:list', '{}', GUARD_KV_CACHE_MS),
       env.ASSETS.fetch(new URL('/panel.xaml', url.origin)).catch((e) => {
         console.error('[Middleware] 获取面板静态资源失败：', e);
         return null;
       }),
-      fetchWeather(env, ip),
     ]);
-    const weatherKind = (weather && weather.kind) || null;
 
-    // 封禁检查（与主页一致）
     if (ip && ip !== 'unknown') {
       let blockList = {};
       try { blockList = JSON.parse(blockRaw || '{}'); } catch (e) { console.error('[Middleware] 面板封禁列表解析失败：', e); }
@@ -320,27 +321,29 @@ export async function onRequest(context) {
     }
 
     try {
+      const weather = await fetchWeather(env, ip);
+      const weatherKind = (weather && weather.kind) || null;
       const date = getBeijingDate();
       const today = date.dateStr;
       const heroUrl = quizImageFor(weatherKind, date, url.origin);
 
-      // 每日一题（与主页完全一致：IP + 北京时间日期确定性抽取）
+      // 每日一题（IP + 北京时间日期确定性抽取）
       const quizIdx = deterministicIndex(ip, today, 'quiz', QUIZ.length);
       const quiz = QUIZ[quizIdx];
       const quizNo = '第 ' + (quizIdx + 1) + ' 题 / 共 ' + QUIZ.length + ' 题';
 
       // 彩蛋（IP + 北京时间日期确定性：每天每个 IP 一条，次日自动换新）
       const egg = EGGS[deterministicIndex(ip, today, "egg", EGGS.length)];
-      const eggData = egg.title + '|' + egg.content;
+      const eggData = escapeXamlAttr(egg.title + '|' + egg.content);
 
       panel = panel
-        .replace(/__QUIZ_IMAGE__/g, heroUrl)
-        .replace(/__EGG_DATA__/g, eggData)
-        .replace(/__QUIZ_Q__/g, quiz.q)
-        .replace(/__QUIZ_A__/g, quiz.a)
-        .replace(/<!--\s*__QUIZ_TAG__\s*-->|__QUIZ_TAG__/g, buildQuizTag(quiz.cat))
-        .replace(/__QUIZ_ACCENT__/g, quizAccent(quiz.cat))
-        .replace(/__QUIZ_NO__/g, quizNo);
+        .replace(/__QUIZ_IMAGE__/g, () => escapeXamlAttr(heroUrl))
+        .replace(/__EGG_DATA__/g, () => eggData)
+        .replace(/__QUIZ_Q__/g, () => escapeXamlAttr(quiz.q))
+        .replace(/__QUIZ_A__/g, () => escapeXamlAttr(quiz.a))
+        .replace(/<!--\s*__QUIZ_TAG__\s*-->|__QUIZ_TAG__/g, () => buildQuizTag(quiz.cat))
+        .replace(/__QUIZ_ACCENT__/g, () => quizAccent(quiz.cat))
+        .replace(/__QUIZ_NO__/g, () => quizNo);
 
       return new Response(panel, {
         headers: Object.assign({}, XAML_HEADERS_NO_STORE, { 'Vary': 'CF-Connecting-IP' }),

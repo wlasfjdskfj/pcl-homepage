@@ -3,6 +3,8 @@
  * 由 functions/admin.js 引用；放在 _lib/ 下不会被当成路由。
  */
 
+import { escapeHtml } from './admin-util.js';
+
 /* ---------------- 主题脚本 ---------------- */
 
 const THEME_SCRIPT = `
@@ -92,7 +94,8 @@ html[data-theme="light"] {
 
 /* ---------------- 登录页 ---------------- */
 
-function loginPage(hasTried) {
+function loginPage(error = false) {
+  const errText = typeof error === "string" ? error : (error ? "密码错误" : "");
   return `<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
@@ -174,7 +177,7 @@ function loginPage(hasTried) {
   button[type=submit]:active { transform: scale(.97); }
   .err {
     color:var(--accent-2); font-size:12px; margin-top:10px; text-align:center;
-    animation: shake .4s; ${hasTried ? "" : "display:none;"}
+    animation: shake .4s; ${errText ? "" : "display:none;"}
   }
   @keyframes shake {
     0%,100% { transform: translateX(0); }
@@ -201,7 +204,7 @@ function loginPage(hasTried) {
     <form method="post">
       <input type="password" name="pwd" placeholder="请输入密码" autofocus autocomplete="current-password">
       <button type="submit">登 录</button>
-      <div class="err">${hasTried ? "密码错误" : ""}</div>
+      <div class="err">${escapeHtml(errText)}</div>
     </form>
   </div>
 </body>
